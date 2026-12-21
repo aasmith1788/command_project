@@ -1,23 +1,14 @@
 # Pitcher Command from Inferred Intent
+
+Purpose of project is to estimate a probability distibution over where 
+he was trying to throw it. Fit in PyMC and SciPy on one season (2024) of 
+pitch-level TrackMan rows. 
  
-Estimates how well a pitcher commands the baseball by recovering, for every
-pitch, a probability distribution over where he was trying to throw it,
-rather than assuming a single target. Fit in PyMC and SciPy on one season
-(2024) of pitch-level TrackMan rows. The intent model (Stage 3) covers 496
-pitchers and 134,895 pitches.
- 
-It is a three-stage hierarchical model. Each stage removes one component of a
-pitch's location that is not the pitcher's choice (what the league does with
-that pitch shape in that count, and how that particular hitter gets worked), and
-the last stage splits what remains into intent and miss, with per-pitcher effects
-pooled toward comparable pitchers by how much each one's own data supports them.
- 
-The data carries the count on every pitch, and Stage 3 does not use it. Count
-is largely an indicator of how the league changes its target, and Stage 1's
-`u_tc` term already removes that directly, in feet, at 83 pitch-type × count
-levels. Giving the pitcher his own per-count target on top of that would let the
-model reclassify a genuine miss as a deliberate change of plan, and it fragmented
-the pooling groups to roughly 1.9 cells each.
+It is a three-stage hierarchical model. Each stage removes one aspect of a
+pitch's location (1:what the league does with
+that pitch shape in that count, 2: how that particular hitter gets worked, 3: pitcher effect). 
+The last stage splits what remains into intent and miss, with per-pitcher effects
+pooled toward similar pitchers.
  
 Code layout, environment setup and how to run the scripts are in
 [CODE_DOCUMENTATION.md](CODE_DOCUMENTATION.md).
@@ -57,22 +48,18 @@ where the pitch went  =  what the league does with this shape, in this count   m
  
 Height and side are fit as two separate models through Stages 1 and 2, and
 only rejoin in Stage 3, where the execution kernel is bivariate and carries a
-plug-in height/side correlation. Everything is fit in a mirrored frame: plate
+plug-in height/side correlation. The pitch data is mirrored: plate
 side, horizontal break and release side are all reflected for left-handed
 pitchers, so the model sees `same`-handed and `opposite`-handed matchups rather
-than four hand combinations. That halves the number of categorical levels and
-doubles the pitches behind each. Anything with a left/right orientation is
-flipped back before it is reported.
- 
+than four hand combinations. 
+
 ### `mu_pop`: the population location
  
-Where the league puts this pitch shape in this count against this matchup. It
-is subtracted first, so nothing downstream has to re-learn that a slider to a
-same-handed hitter lives low and away.
+Where the league puts this pitch shape in this count against this matchup. 
  
-Stage 1 is fit on a stratified training sample, not every pitch: each
-pitch type × matchup × count cell is capped at `STAGE1_CAP_PER_CELL` pitches so
-common cells do not swamp rare ones, and counts with fewer than 200 pitches are
+Stage 1 is fit on a stratified training sample. each
+pitch type × matchup × count cell is capped at `STAGE1_CAP_PER_CELL` pitches. This helps with 
+computation time. Additionally, counts with fewer than 200 pitches are
 dropped. The fitted surface is then evaluated on every pitch. Location is
 standardized before fitting and rescaled on output.
  
@@ -80,7 +67,7 @@ Movement enters as a joint 2-D spline surface over horizontal and induced
 vertical break (56 basis columns), group-centered on pitch type, so the surface
 carries only within-type movement structure and the categorical block carries
 the type means. Without the centering, surface and type effect were a
-near-redundant pair and the sampler crawled along the ridge between them.
+near-redundant pair.
  
 Release speed enters as an additive 1-D smooth, for the height model only,
 fit orthogonal to the movement surface so the two cannot trade the same variance.
@@ -102,88 +89,109 @@ type × count already spans count, and a main effect on top of it came back at
  
 `sigma_pop` is its own log-linear submodel, not a constant: a 2-D spline over
 movement plus pitch type, count and matchup effects. Execution spread genuinely
-varies by pitch shape, type, count and matchup, and Stage 3 divides by it. A
-fastball and a curveball are not held to the same standard of "close."
+varies by pitch shape, type, count and matchup. We use this number in Stage 3 when 
+constructing command +.
  
-Stage 1 is non-centered throughout, and the coefficients passed downstream are
-stored as the posterior mean of `w_raw × tau`, not the product of the two means.
-Under non-centering the two factors are anti-correlated, and the product of
-means can land far from either posterior mode.
+Stage 1 is non-centered throughout, and the coefficients passed downstream are 
+the posterior mean of the joint product
+`w_raw × tau`, computed by multiplying the two sample-by-sample across MCMC
+draws and then averaging, rather than multiplying their separate posterior means. 
+In the non-centered parameterization, `w_raw` is a unit-normal random variable
+and `tau` is the group-level standard deviation, so their product `w_raw × tau`
+recovers the actual group effect coefficient.
+Non-centering makes `w_raw` and `tau` anti-correlated in the posterior, draws
+where `tau` is small compensate with large `w_raw` values and vice versa, so
+the product of their individual means systematically misestimates the true
+expected coefficient. On the 2024 side fit this naive shortcut diverged from the
+correct joint mean by up to 1.54 standard deviations.
  
 ### `omega`: the batter effect
  
-One value per batter × pitch type × matchup, three-level partial pooling:
-global → (exit-velocity octile × pitch type × matchup) → the batter cell itself.
-Octiles are computed within batter stance, because pooled octiles partly encoded
-handedness. 5,018 batter cells sit under 124 octile levels with a median of 44
-batters each and no singletons.
- 
-The pooling target is deliberately crossed on the raw pitch type rather than
-the movement sub-cluster. A sparse batter's `omega` on a slider should shrink
-toward what comparable hitters get on sliders, not toward his own average over
-every pitch, and against the sub-clusters this key produced 398 levels of which
-28% held a single batter.
- 
-No batter cell is pruned (`MIN_PITCHES_BATTER_CLUSTER = 1`), so every batter
-seen gets an `omega`; a thin cell is simply shrunk hard toward its octile.
-Batters with fewer than 10 tracked batted balls cannot be placed in an
-exit-velocity octile and go in a separate sparse bin that shrinks to global.
- 
-Both levels are non-centered. Realized spread is 0.048 ft (height) and 0.053 ft
-(side): real, and about two-thirds the size of the population surface itself.
+Stage 2 estimates a batter-level aim adjustment: how much each batter's
+intended contact point shifts the pitch's target relative to the population aim
+from Stage 1.
+
+Each batter cell is defined by the combination of batter identity, pitch type,
+and matchup (the mirrored pitcher-hand x batter-stance pairing). So the same
+batter has a separate adjustment for fastballs in same-hand matchups versus
+sliders in opposite-hand matchups, because the zone a pitcher targets shifts
+with all three.
+
+These batter cells are partially pooled through a three-level hierarchy. At the
+top is a global mean. Below that sit octile groups: batters are binned into
+eight tiers by exit velocity within their batting stance (not pooled across
+stances, because pooled octiles partly encoded handedness rather than quality),
+crossed with pitch type and matchup, giving 124 octile-level groups with a
+median of 44 batters each and no singletons. At the bottom sit the 5,018
+individual batter cells. A batter cell with few pitches is not removed; it is
+ shrunk heavily toward its octile group, which is itself shrunk toward the
+global mean. Batters with fewer than 10 tracked batted balls cannot be placed in
+an exit-velocity octile and instead fall into a separate sparse bin that shrinks
+directly to the global mean.
+
+The pooling target is crossed on the raw pitch type, so a sparse batter's
+slider adjustment shrinks toward what comparable hitters see on sliders
+specifically.
+
+Both the octile-to-global and batter-to-octile levels use a non-centered
+parameterization (the same `w_raw x tau` structure described above). The
+realized spread of batter adjustments is 0.048 ft for height and 0.053 ft for
+side: small but real, roughly two-thirds the magnitude of the population
+movement surface from Stage 1.
  
 ### the intent surface: where he was trying to throw
  
-Each pitcher × pitch type × matchup cell gets a continuous density over
-location offsets: a mixture of 81 Gaussian bumps on a 9×9 grid at 0.30 ft
-spacing, with weights from a softmax so they sum to exactly 1. The grid lives in
-residual space: it is centered on each pitch's base location
-(`mu_pop + omega`), not fixed to the strike zone. The bumps are basis centers,
-not zones and not targets. The surface is evaluable at any coordinate, and
-nothing is ever binned.
- 
-The 81 knot logits are not free parameters. They are generated from a
-low-rank basis `T`, built from the eigenvectors of a second-order difference
-penalty across the grid: the constant and linear directions are left
-unpenalized, so a surface's overall position and tilt are free, while wiggly
-directions are shrunk and the roughest are truncated away. An i.i.d. Gaussian
-penalty on the coefficients is therefore exactly a smoothness penalty on the
-surface.
- 
-Execution noise is convolved in analytically. The pitch he actually threw is the
-intended location plus a bivariate Gaussian error with the per-pitch `sigma_pop`
-and a fixed height/side correlation, and because both halves are Gaussian the
-covariances simply add:
- 
-```
-p(y) = sum_m w_m * N2(y | knot_m, Sigma_i + bw^2 I)
-```
- 
-The integral over the plate never has to be computed numerically, the whole
-(N × 81) kernel matrix is constant, and the entire likelihood is a gather plus a
-`logsumexp`.
- 
-Pooling is one rung: a cell shrinks toward its (fastball-velo octile × pitch type
-× matchup) group, 124 levels with a median of 30 pitcher-cells each. A cell with
-fewer than 30 pitches carries no free deviation at all; it is its group's
-surface, fully shrunk. 1,309 of 3,850 cells clear that bar, covering 82.2% of
-pitches. The group coefficients `g` and cell deviations `eps` share one penalty
-strength `lambda`.
- 
-Nothing is pruned before Stage 3 either: `MIN_PITCHES_PITCHER = 0` and
-`MIN_PITCHES_PITCHER_CLUSTER = 1`, so all 496 pitchers and every cell enter the
-fit. The only exclusion is the 300-pitch leaderboard gate, which applies after
-fitting. Pitchers with fewer than 25 fastballs or sinkers cannot be placed in a
-velocity octile and are pooled in a separate sparse group.
- 
-Stage 3 is fit by penalized maximum likelihood (L-BFGS with an exact analytic
-gradient), not MCMC. The parameter posterior is not read by anything downstream:
-the output is the per-pitch intent distribution `p(x | y)`, which is derived
-from the fitted surface rather than from uncertainty about it. Sampling 28,660
-parameters to characterize a posterior nothing consumes projected out to roughly
-23 hours. The optimizer converges in 82 iterations and 1m53s. What is genuinely
-given up is credible intervals on the surfaces themselves; the model is
-unchanged and could be sampled if they are ever wanted.
+Stage 3 models each pitcher's intent distribution: given the pitch that arrived
+at the plate, where was the pitcher trying to throw it?
+
+Each pitcher x pitch type x matchup cell gets its own continuous aiming surface,
+represented as a mixture of 81 Gaussian bumps arranged on a 9x9 grid with
+0.30 ft spacing. The mixture weights come from a softmax so they sum to exactly
+1. The grid lives in residual space, meaning it is centered on each pitch's base
+location (population aim from Stage 1 plus the batter adjustment from Stage 2),
+not fixed to the strike zone. The bumps are basis centers that define the shape
+of the surface, not discrete zones or aim targets. The surface can be evaluated
+at any continuous coordinate; nothing is binned.
+
+The 81 knot logits are not free parameters. They are generated from a low-rank
+basis matrix T, built from the eigenvectors of a second-order difference penalty
+across the grid. The constant and linear eigenvectors are left unpenalized, so a
+surface's overall position and tilt are unconstrained, while progressively
+wigglier directions are shrunk and the roughest are truncated entirely. Placing
+an i.i.d. Gaussian penalty on the coefficients in this basis is mathematically
+equivalent to a smoothness penalty on the resulting surface.
+
+Execution noise is folded in analytically rather than simulated. The observed 
+pitch location is the intended location plus a bivariate Gaussian error using
+the per-pitch population sigma from Stage 1 and a fixed height/side correlation.
+Because both the intent mixture components and the execution error are Gaussian,
+their covariances simply add: p(y) = sum_m w_m * N2(y | knot_m, Sigma_intent +
+bandwidth^2 * I). This means the integral over the plate never requires
+numerical approximation. The entire (N x 81) kernel matrix is constant across
+optimizer iterations, and the full likelihood reduces to a gather operation plus
+a logsumexp.
+
+Pooling is a single level: each pitcher cell shrinks toward a group defined by
+fastball-velocity octile x pitch type x matchup, giving 124 groups with a median
+of 30 pitcher cells each. Cells with fewer than 30 pitches carry no free
+deviation from their group surface; they are fully shrunk to the group mean.
+1,309 of 3,850 cells clear that threshold, covering 82.2% of pitches. The group
+coefficients and cell deviations share a single penalty strength lambda.
+Pitchers with fewer than 25 fastballs or sinkers cannot be placed in a velocity
+octile and are pooled into a separate sparse group that shrinks to global.
+
+No pitcher or cell is pruned before fitting: all 496 pitchers and every cell
+enter Stage 3. The only exclusion is the 300-pitch leaderboard gate applied
+after fitting. Sparse cells are simply shrunk hard toward their group.
+
+Stage 3 is fit by penalized maximum likelihood using L-BFGS with an exact
+analytic gradient, not by MCMC. Nothing downstream reads the parameter
+posterior; the output is the per-pitch intent distribution p(x | y), derived
+from the fitted surface. Sampling the 28,660 parameters to characterize a
+posterior that nothing consumes projected out to roughly 23 hours. The optimizer
+converges in 82 iterations and 1 minute 53 seconds. The tradeoff is that
+credible intervals on the surfaces themselves are unavailable, though the model
+is unchanged and could be sampled if they were ever needed.
  
 ### `miss` and Command+
  
