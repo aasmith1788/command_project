@@ -1,10 +1,10 @@
 # Pitcher Command from Inferred Intent
 
 Purpose of project is to estimate a probability distibution over where 
-he was trying to throw it. Fit in PyMC and SciPy on one season (2024) of 
+the pitcher is aiming the baseball. Fit in PyMC and SciPy on one season (2024) of 
 pitch-level TrackMan rows. 
  
-It is a three-stage hierarchical model. Each stage removes one aspect of a
+The model is a three-stage hierarchical model. Each stage removes one aspect of a
 pitch's location (1:what the league does with
 that pitch shape in that count, 2: how that particular hitter gets worked, 3: pitcher effect). 
 The last stage splits what remains into intent and miss, with per-pitcher effects
@@ -36,8 +36,7 @@ Stage 3   r2[i]     = r1[i] - omega[b(i)]                                 penali
           Command+  = 100 - (avg_miss - mean) / sd * 10
 ```
  
-The same thing in words. Every pitch's location is four things added together,
-and the metric is the size of the last one:
+Below in words:
  
 ```
 where the pitch went  =  what the league does with this shape, in this count   mu_pop
@@ -46,16 +45,15 @@ where the pitch went  =  what the league does with this shape, in this count   m
                       +  how far he missed                                     miss
 ```
  
-Height and side are fit as two separate models through Stages 1 and 2, and
-only rejoin in Stage 3, where the execution kernel is bivariate and carries a
+Height and side are fit as two separate models through Stages 1 and 2. Stage 3 models both. 
+In stage 3 the execution kernel is bivariate and carries a
 plug-in height/side correlation. The pitch data is mirrored: plate
 side, horizontal break and release side are all reflected for left-handed
 pitchers, so the model sees `same`-handed and `opposite`-handed matchups rather
 than four hand combinations. 
 
 ### `mu_pop`: the population location
- 
-Where the league puts this pitch shape in this count against this matchup. 
+
  
 Stage 1 is fit on a stratified training sample. each
 pitch type × matchup × count cell is capped at `STAGE1_CAP_PER_CELL` pitches. This helps with 
@@ -71,8 +69,8 @@ near-redundant pair.
  
 Release speed enters as an additive 1-D smooth, for the height model only,
 fit orthogonal to the movement surface so the two cannot trade the same variance.
-It is dropped from the side model. That is an empirical finding, not a
-simplification: with the smooth in, the side fit came back at R-hat 1.50 and ESS
+It is dropped from the side model. That is an empirical finding: 
+with the smooth in, the side fit came back at R-hat 1.50 and ESS
 7 on `tau_velo` while every other parameter in the stage sat at 1.02 or below,
 with chains splitting bimodally (0.08, 0.08, 4.40, and one wandering 0.006–5.95)
 and the disagreement confined to the top three basis coefficients over a velocity
@@ -108,7 +106,7 @@ correct joint mean by up to 1.54 standard deviations.
 ### `omega`: the batter effect
  
 Stage 2 estimates a batter-level aim adjustment: how much each batter's
-intended contact point shifts the pitch's target relative to the population aim
+intended zone shifts the pitch's target relative to the population aim
 from Stage 1.
 
 Each batter cell is defined by the combination of batter identity, pitch type,
@@ -119,8 +117,8 @@ with all three.
 
 These batter cells are partially pooled through a three-level hierarchy. At the
 top is a global mean. Below that sit octile groups: batters are binned into
-eight tiers by exit velocity within their batting stance (not pooled across
-stances, because pooled octiles partly encoded handedness rather than quality),
+eight tiers by exit velocity within their batting handedness (not pooled across
+handedness, because pooled octiles partly encoded handedness rather than quality),
 crossed with pitch type and matchup, giving 124 octile-level groups with a
 median of 44 batters each and no singletons. At the bottom sit the 5,018
 individual batter cells. A batter cell with few pitches is not removed; it is
